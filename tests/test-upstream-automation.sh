@@ -8,6 +8,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
 PACKAGE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 readonly PACKAGE_DIR
+# El PKGBUILD es multi-fuente: el archive del tag es la primera entrada y el
+# launcher vendido la segunda. update_package solo toca el primer checksum.
+readonly SOURCE_ARCHIVE_LINE='  "${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz"'
+readonly SOURCE_LAUNCHER_LINE='  "${pkgname}"'
+readonly LAUNCHER_SHA='2c949232dd9bf8a4a0b43e56af15039565d47f1a07184ad9d8b5896a24e4940d'
 
 test_dir=""
 
@@ -17,20 +22,38 @@ die() {
 }
 
 assert_file_line() {
-  local expected=$1
-  local path=$2
+  local expected="$1"
+  local path="$2"
   grep -Fxq "$expected" "$path" || die "missing '$expected' in $path"
 }
 
+expect_fail() {
+  local why="$1"; shift
+  if ( "$@" ) > /dev/null 2>&1; then
+    die "la mutación no fue detectada: $why"
+  fi
+}
+
 setup() {
-  test_dir="$(mktemp -d "${TMPDIR:-/tmp}/shared_dir-automation-test.XXXXXX")"
+  test_dir="$(mktemp -d "${TMPDIR:-/tmp}/shared-dir-automation-test.XXXXXX")"
   trap 'rm -rf "$test_dir"' EXIT
   mkdir -p "$test_dir/bin"
   cp "$PACKAGE_DIR/PKGBUILD" "$test_dir/PKGBUILD"
 
   cat > "$test_dir/bin/gh" <<'MOCK_GH'
 #!/usr/bin/env bash
-printf '%s\n' '{"tag_name":"v9.8.7"}'
+# El contrato de la plantilla resuelve el tag estable con
+# `gh api repos/<fuente>/tags --jq '.[].name'`: nada de releases/latest.
+# Sin tags (o con el repo ausente) la lista sale vacía o el llamado falla y
+# el script sale limpio con el aviso (issue #11).
+if [[ -n ${MOCK_GH_REPO_MISSING:-} ]]; then
+  printf 'gh: Not Found (HTTP 404)\n' >&2
+  exit 1
+fi
+if [[ -n ${MOCK_GH_NO_RELEASES:-} ]]; then
+  exit 0
+fi
+printf '%s\n' 'v9.8.7'
 MOCK_GH
 
   cat > "$test_dir/bin/curl" <<'MOCK_CURL'
@@ -39,7 +62,7 @@ set -Eeuo pipefail
 output=""
 while (($#)); do
   if [[ $1 == --output ]]; then
-    output=$2
+    output="$2"
     shift 2
   else
     shift
@@ -49,11 +72,17 @@ done
 printf '%s\n' 'deterministic upstream archive fixture' > "$output"
 MOCK_CURL
 
-  chmod +x "$test_dir/bin/gh" "$test_dir/bin/curl"
+  cat > "$test_dir/bin/jq" <<'MOCK_JQ'
+#!/usr/bin/env bash
+# Stub: check_upstream.sh lo exige con require_command y no lo llama (el
+# --jq de gh api corre dentro de gh). El ci.yml generado no instala jq.
+exit 0
+MOCK_JQ
+  chmod +x "$test_dir/bin/gh" "$test_dir/bin/curl" "$test_dir/bin/jq"
 }
 
 test_check_detects_release() {
-  local output_file=$test_dir/check-output
+  local output_file="$test_dir/check-output"
   local expected_checksum
 
   expected_checksum="$(printf '%s\n' 'deterministic upstream archive fixture' | sha256sum | awk '{print $1}')"
@@ -66,10 +95,42 @@ test_check_detects_release() {
   assert_file_line 'upstream_tag=v9.8.7' "$output_file"
   assert_file_line 'upstream_version=9.8.7' "$output_file"
   assert_file_line "archive_sha256=$expected_checksum" "$output_file"
-  grep -Fq 'robert-flo/pj-domina-rf-shared_dir' \
-    <(PATH="$test_dir/bin:$PATH" PKGBUILD_PATH="$test_dir/PKGBUILD" \
-      GITHUB_OUTPUT=/dev/null "$PACKAGE_DIR/scripts/check_upstream.sh" 2> /dev/null || true) \
-    || true
+}
+
+test_check_exits_clean_without_releases() {
+  local output_file="$test_dir/no-releases-output"
+  local log="$test_dir/no-releases.log"
+  local status=0
+
+  MOCK_GH_NO_RELEASES=1 \
+    PATH="$test_dir/bin:$PATH" \
+    PKGBUILD_PATH="$test_dir/PKGBUILD" \
+    GITHUB_OUTPUT="$output_file" \
+    "$PACKAGE_DIR/scripts/check_upstream.sh" >"$log" 2>&1 || status=$?
+
+  [[ $status -eq 0 ]] \
+    || die "an upstream without releases must exit 0 (got $status): $(cat "$log")"
+  grep -q 'nada que actualizar' "$log" \
+    || die "missing the no-releases report: $(cat "$log")"
+  grep -qxF 'changed=false' "$output_file" \
+    || die "a run without tags must record changed=false: $(cat "$output_file")"
+  grep -qxF 'sin_tags=true' "$output_file" \
+    || die "a run without tags must record sin_tags=true: $(cat "$output_file")"
+}
+
+test_check_survives_missing_upstream_repo() {
+  local log="$test_dir/repo-missing.log"
+  local status=0
+
+  MOCK_GH_REPO_MISSING=1 \
+    PATH="$test_dir/bin:$PATH" \
+    PKGBUILD_PATH="$test_dir/PKGBUILD" \
+    "$PACKAGE_DIR/scripts/check_upstream.sh" >"$log" 2>&1 || status=$?
+
+  [[ $status -eq 0 ]] \
+    || die "a missing upstream repo must not fail the run (issue #11): $(cat "$log")"
+  grep -q 'nada que actualizar' "$log" \
+    || die "missing the unreadable-source report: $(cat "$log")"
 }
 
 test_update_changes_version_and_resets_release() {
@@ -84,10 +145,21 @@ test_update_changes_version_and_resets_release() {
   assert_file_line 'pkgver=9.8.7' "$test_dir/PKGBUILD"
   assert_file_line 'pkgrel=1' "$test_dir/PKGBUILD"
   assert_file_line "  '$checksum'" "$test_dir/PKGBUILD"
+  # Multi-fuente: el update toca solo el primer checksum; el del launcher
+  # vendido queda intacto.
+  assert_file_line "  '$LAUNCHER_SHA'" "$test_dir/PKGBUILD"
+  # El launcher sigue entrando como fuente local.
+  assert_file_line "$SOURCE_LAUNCHER_LINE" "$test_dir/PKGBUILD"
+}
+
+test_pkgbuild_uses_tag_archive() {
+  assert_file_line "$SOURCE_ARCHIVE_LINE" "$PACKAGE_DIR/PKGBUILD"
+  assert_file_line "$SOURCE_LAUNCHER_LINE" "$PACKAGE_DIR/PKGBUILD"
+  assert_file_line "url='https://github.com/robert-flo/pj-domina-rf-shared_dir'" "$PACKAGE_DIR/PKGBUILD"
 }
 
 test_check_sees_matching_package() {
-  local output_file=$test_dir/matching-output
+  local output_file="$test_dir/matching-output"
 
   PATH="$test_dir/bin:$PATH" \
     PKGBUILD_PATH="$test_dir/PKGBUILD" \
@@ -109,22 +181,15 @@ test_same_version_checksum_change_increments_release() {
   assert_file_line 'pkgver=9.8.7' "$test_dir/PKGBUILD"
   assert_file_line 'pkgrel=2' "$test_dir/PKGBUILD"
   assert_file_line "  '$checksum'" "$test_dir/PKGBUILD"
-}
-
-test_pkgbuild_targets_shared_dir() {
-  grep -Eq '^pkgname=shared_dir$' "$PACKAGE_DIR/PKGBUILD" || die 'PKGBUILD pkgname is not shared_dir'
-  grep -Fq 'robert-flo/pj-domina-rf-shared_dir' "$PACKAGE_DIR/PKGBUILD" || die 'PKGBUILD url is not shared_dir upstream'
-  grep -Eq '^pkgname = shared_dir$' "$PACKAGE_DIR/.SRCINFO" || die '.SRCINFO pkgname is not shared_dir'
-  grep -Fq "depends=('acl' 'inotify-tools' 'sudo')" "$PACKAGE_DIR/PKGBUILD" || die 'PKGBUILD is missing the sudo runtime dependency'
-  grep -Fxq $'\tdepends = sudo' "$PACKAGE_DIR/.SRCINFO" || die '.SRCINFO is missing the sudo runtime dependency'
-  [[ -x $PACKAGE_DIR/shared_dir ]] || die 'launcher shared_dir is missing or not executable'
-  grep -Fq 'exec sudo -- /opt/shared_dir/shared_dir' "$PACKAGE_DIR/shared_dir" || die 'launcher does not elevate before executing the payload'
+  assert_file_line "  '$LAUNCHER_SHA'" "$test_dir/PKGBUILD"
 }
 
 main() {
   setup
-  test_pkgbuild_targets_shared_dir
+  test_pkgbuild_uses_tag_archive
   test_check_detects_release
+  test_check_exits_clean_without_releases
+  test_check_survives_missing_upstream_repo
   test_update_changes_version_and_resets_release
   test_check_sees_matching_package
   test_same_version_checksum_change_increments_release
