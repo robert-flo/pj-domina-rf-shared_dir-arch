@@ -1,0 +1,6 @@
+pkgname: shared_dir
+fuente: robert-flo/pj-domina-rf-shared_dir
+canal: stable
+template_ref: fddcf0576600d5dfadacce6d0a25ae8ddf209502
+extras:
+  - shared_dir
